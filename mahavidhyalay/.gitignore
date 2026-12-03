@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-demo/
+.env
+.env.local
+.firebase/
+# Private material (constitution text, real members) never goes to git.
+private-seed/*
+!private-seed/README.md
+functions/node_modules/

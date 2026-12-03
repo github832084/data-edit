@@ -1,0 +1,79 @@
+rules_version = '2';
+// Access rules. Every check runs on the server; the app hides buttons, these rules enforce them.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function email() { return request.auth.token.email.lower(); }
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function me() { return get(/databases/$(database)/documents/members/$(email())).data; }
+    function active() { return signedIn() && exists(/databases/$(database)/documents/members/$(email())) && me().active == true; }
+    function admin() { return active() && me().isAdmin == true; }
+    function head(d) { return active() && (me().isAdmin == true || d in me().headOf); }
+    function planner(d) { return active() && (me().isAdmin == true || d in me().headOf || d in me().plannerOf); }
+    function bootstrapped() { return exists(/databases/$(database)/documents/settings/bootstrap); }
+
+    // Members: everyone signed in reads the registry; only the admin changes it.
+    match /members/{id} {
+      allow read: if active() || (signedIn() && id == email());
+      allow write: if admin();
+      // very first sign-in on an empty system becomes admin (together with settings/bootstrap)
+      allow create: if signedIn() && !bootstrapped() && id == email()
+        && request.resource.data.isAdmin == true
+        && existsAfter(/databases/$(database)/documents/settings/bootstrap);
+    }
+
+    match /departments/{id} {
+      allow read: if active();
+      allow write: if admin() || (!bootstrapped() && signedIn() && existsAfter(/databases/$(database)/documents/settings/bootstrap));
+    }
+
+    match /settings/{id} {
+      allow read: if signedIn();
+      allow write: if admin() || (!bootstrapped() && signedIn() && id in ['bootstrap', 'app']);
+    }
+
+    // Constitution: readable by all members; changed by the department head
+    // (finalizing minutes with an amendment, import, or the agenda rule).
+    match /clauses/{id} {
+      allow read: if active();
+      allow create, update: if head(request.resource.data.deptId);
+      allow delete: if admin();
+    }
+
+    // Meetings: head and planner prepare; a finalized meeting is locked; only the head finalizes.
+    match /meetings/{id} {
+      allow read: if active();
+      allow create: if planner(request.resource.data.deptId) && request.resource.data.status == 'draft';
+      allow update: if planner(resource.data.deptId)
+        && request.resource.data.deptId == resource.data.deptId
+        && resource.data.status in ['draft', 'scheduled']
+        && (request.resource.data.status != 'finalized' || head(resource.data.deptId));
+      allow delete: if false;
+    }
+
+    // Seva: created only by the department head (at finalization); the assignee updates progress.
+    match /tasks/{id} {
+      allow read: if active();
+      allow create: if head(request.resource.data.deptId);
+      allow update: if active() && (
+        head(resource.data.deptId) ||
+        (resource.data.assignee == email()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'log'])
+          && request.resource.data.status in ['inProgress', 'submitted', 'done']
+          && !(request.resource.data.status == 'done' && resource.data.needsVerification == true)));
+      allow delete: if false;
+    }
+
+    // In-app messages: the recipient reads / marks read; members create them as part of a workflow.
+    match /notices/{id} {
+      allow read: if signedIn() && resource.data.to == email();
+      allow create: if active();
+      allow update: if signedIn() && resource.data.to == email()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+    }
+
+    // Outgoing email queue for the "Trigger Email" extension. Write-only from the app.
+    match /mail/{id} {
+      allow create: if active() && get(/databases/$(database)/documents/settings/app).data.emailEnabled == true;
+    }
+  }
+}
